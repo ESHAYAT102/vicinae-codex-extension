@@ -6,7 +6,7 @@ if ! command -v bun &> /dev/null; then
 fi
 
 # Clone the repository
-git clone https://github.com/ESHAYAT102/vicinae-codex-extension.git
+git clone https://get.eshayat.com/vicinae-codex-extension.git
 
 # Navigate into the directory
 cd vicinae-codex-extension

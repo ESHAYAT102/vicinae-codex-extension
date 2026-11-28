@@ -41,7 +41,7 @@ Then complete sign-in flow with OpenAI account.
 > **Note:** You'll need to manually re-run this command to update the extension when updates are released.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ESHAYAT102/vicinae-codex-extension/refs/heads/main/install.sh | bash
+curl -fsSL https://get.eshayat.com/vicinae-codex-extension/install.sh | bash
 ```
 
 ### Manual Install
@@ -49,7 +49,7 @@ curl -fsSL https://raw.githubusercontent.com/ESHAYAT102/vicinae-codex-extension/
 Clone the repository:
 
 ```bash
-git clone https://github.com/ESHAYAT102/vicinae-codex-extension.git
+git clone https://get.eshayat.com/vicinae-codex-extension.git
 ```
 
 Navigate to the extension directory:
