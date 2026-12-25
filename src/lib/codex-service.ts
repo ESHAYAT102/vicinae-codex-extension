@@ -750,7 +750,6 @@ async function runCodexPrompt({
 		"exec",
 		"--json",
 		"--skip-git-repo-check",
-		"--full-auto",
 		"-s",
 		"read-only",
 		"-o",
