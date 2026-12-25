@@ -965,7 +965,7 @@ function SessionActions({
 					const confirmed = await confirmAlert({
 						title: `Delete "${session.title}" permanently?`,
 						message:
-							"This removes session from Vicinae storage and also deletes matching Codex session artifacts when found.",
+							"This removes the chat from Vicinae. It also deletes Codex files if the chat links to a verified Codex thread.",
 						primaryAction: {
 							title: "Delete Permanently",
 							style: Alert.ActionStyle.Destructive,

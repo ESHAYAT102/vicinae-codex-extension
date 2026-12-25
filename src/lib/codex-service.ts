@@ -4,6 +4,7 @@ import {
 	mkdir,
 	readFile,
 	readdir,
+	rename,
 	rm,
 	stat,
 	writeFile,
@@ -44,6 +45,7 @@ export type Session = {
 	model: string;
 	workDirectory?: string;
 	codexSessionId?: string;
+	codexThreadSource?: "extension" | "ambient";
 	archivedAt?: string;
 	isTemporary?: boolean;
 	messages: SessionMessage[];
@@ -89,6 +91,7 @@ type CodexPreparedAttachments = {
 type CodexRunResult = {
 	lastMessage: string;
 	codexSessionId?: string;
+	codexThreadSource?: Session["codexThreadSource"];
 	model: string;
 };
 
@@ -112,6 +115,10 @@ type AmbientEventPayload = {
 	phase?: string;
 	images?: string[];
 	local_images?: string[];
+	item?: {
+		type?: string;
+		content?: Array<{ type?: string; text?: string; path?: string }>;
+	};
 };
 
 type AmbientResponseMessagePayload = {
@@ -131,6 +138,8 @@ type AmbientSessionRecord = {
 };
 
 const STORAGE_FILE = join(environment.supportPath, "sessions.json");
+const STORAGE_LOCK = `${STORAGE_FILE}.lock`;
+const STORAGE_LOCK_STALE_MS = 10_000;
 const OUTPUT_DIR = join(environment.supportPath, "outputs");
 const LOCAL_CODEX_BIN = join(process.env.HOME ?? "", ".local", "bin", "codex");
 const NPM_NPX_CACHE_DIR = join(process.env.HOME ?? "", ".npm", "_npx");
@@ -176,7 +185,68 @@ async function readStoredSessions(): Promise<Session[]> {
 
 export async function writeSessions(sessions: Session[]) {
 	await mkdir(environment.supportPath, { recursive: true });
-	await writeFile(STORAGE_FILE, JSON.stringify({ sessions }, null, 2), "utf8");
+	// Rename a complete file into place so readers never see a partial one.
+	const temporaryFile = `${STORAGE_FILE}.${createId("tmp")}`;
+	try {
+		await writeFile(temporaryFile, JSON.stringify({ sessions }, null, 2), "utf8");
+		await rename(temporaryFile, STORAGE_FILE);
+	} catch (error) {
+		await rm(temporaryFile, { force: true });
+		throw error;
+	}
+}
+
+// Commands can run at the same time, so each change re-reads the store under a
+// lock and touches only its own rows.
+async function updateStoredSessions(update: (sessions: Session[]) => Session[]) {
+	await mkdir(environment.supportPath, { recursive: true });
+	await acquireStorageLock();
+	try {
+		const sessions = await readStoredSessions();
+		const nextSessions = update(sessions);
+		if (nextSessions !== sessions) await writeSessions(nextSessions);
+	} finally {
+		await rm(STORAGE_LOCK, { recursive: true, force: true });
+	}
+}
+
+async function acquireStorageLock() {
+	const deadline = Date.now() + STORAGE_LOCK_STALE_MS * 2;
+	while (true) {
+		try {
+			await mkdir(STORAGE_LOCK);
+			return;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+		const lockStats = await stat(STORAGE_LOCK).catch(() => undefined);
+		if (lockStats && Date.now() - lockStats.mtimeMs > STORAGE_LOCK_STALE_MS) {
+			await rm(STORAGE_LOCK, { recursive: true, force: true });
+			continue;
+		}
+		if (Date.now() > deadline) throw new Error("The session store is busy. Try again.");
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+}
+
+function putSession(sessions: Session[], session: Session) {
+	return sessions.some((item) => item.id === session.id)
+		? sessions.map((item) => (item.id === session.id ? session : item))
+		: [session, ...sessions];
+}
+
+async function changeSession(
+	sessionId: string,
+	change: (session: Session) => Session,
+) {
+	const session = await getSessionById(sessionId);
+	if (!session) return undefined;
+	let nextSession: Session | undefined;
+	await updateStoredSessions((sessions) => {
+		nextSession = change(sessions.find((item) => item.id === sessionId) ?? session);
+		return putSession(sessions, nextSession);
+	});
+	return nextSession;
 }
 
 export function sortSessions(sessions: Session[]) {
@@ -189,52 +259,35 @@ export async function getSessionById(sessionId: string) {
 }
 
 export async function renameSession(sessionId: string, title: string) {
-	const sessions = await readSessions();
-	const nextSessions = sessions.map((session) =>
-		session.id === sessionId
-			? {
-					...session,
-					title: title.trim() || "Untitled session",
-					updatedAt: new Date().toISOString(),
-				}
-			: session,
-	);
-	await writeSessions(nextSessions);
-	return nextSessions.find((session) => session.id === sessionId);
+	return await changeSession(sessionId, (session) => ({
+		...session,
+		title: title.trim() || "Untitled session",
+		updatedAt: new Date().toISOString(),
+	}));
 }
 
 export async function setSessionArchived(sessionId: string, archived: boolean) {
-	const sessions = await readSessions();
 	const now = new Date().toISOString();
-	const nextSessions = sessions.map((session) =>
-		session.id === sessionId
-			? {
-					...session,
-					archivedAt: archived ? now : undefined,
-					updatedAt: now,
-				}
-			: session,
-	);
-	await writeSessions(nextSessions);
-	return nextSessions.find((session) => session.id === sessionId);
+	return await changeSession(sessionId, (session) => ({
+		...session,
+		archivedAt: archived ? now : undefined,
+		updatedAt: now,
+	}));
 }
 
 export async function deleteSessionPermanently(sessionId: string) {
-	const sessions = await readSessions();
-	const session = sessions.find((item) => item.id === sessionId);
-	const nextSessions = sessions.filter((item) => item.id !== sessionId);
-	await writeSessions(nextSessions);
-	if (session?.codexSessionId) {
-		await deleteAmbientCodexArtifacts(session.codexSessionId);
-	}
+	const session = await getSessionById(sessionId);
+	await updateStoredSessions((sessions) =>
+		sessions.filter((item) => item.id !== sessionId),
+	);
+	const threadId = verifiedThreadId(session);
+	if (threadId) await deleteAmbientCodexArtifacts(threadId);
 }
 
 export async function deleteTemporarySession(session?: Session) {
-	if (!session?.isTemporary || !session.codexSessionId) {
-		return;
-	}
-
-	await deleteAmbientCodexArtifacts(session.codexSessionId);
+	if (!session?.isTemporary || session.codexThreadSource !== "extension") return;
+	const threadId = verifiedThreadId(session);
+	if (threadId) await deleteAmbientCodexArtifacts(threadId);
 }
 
 export async function submitPrompt(
@@ -245,6 +298,19 @@ export async function submitPrompt(
 	const prompt = values.prompt.trim();
 	if (!prompt) {
 		throw new Error("Add prompt before sending.");
+	}
+
+	if (targetSession) {
+		// A follow-up keeps the chat. Record that first, so cleanup cannot delete
+		// the thread while Codex is using it.
+		const targetId = typeof targetSession === "string" ? targetSession : targetSession.id;
+		await updateStoredSessions((sessions) =>
+			sessions.some((session) => session.id === targetId && session.isTemporary)
+				? sessions.map((session) =>
+						session.id === targetId ? { ...session, isTemporary: false } : session,
+					)
+				: sessions,
+		);
 	}
 
 	await reportProgress(onProgress, "Reading sessions");
@@ -332,39 +398,42 @@ export async function submitPrompt(
 		createdAt: new Date().toISOString(),
 	};
 
-	const nextSession: Session = existingSession
-		? {
-				...existingSession,
-				title,
-				model: runResult.model,
-				workDirectory,
-				codexSessionId:
-					runResult.codexSessionId ?? existingSession.codexSessionId,
-				updatedAt: assistantMessage.createdAt,
-				isTemporary: false,
-				messages: [...existingSession.messages, userMessage, assistantMessage],
-			}
-		: {
-				id: createId("session"),
-				title,
-				createdAt: userMessage.createdAt,
-				updatedAt: assistantMessage.createdAt,
+	let nextSession: Session = {
+		id: createId("session"),
+		title,
+		createdAt: userMessage.createdAt,
+		updatedAt: assistantMessage.createdAt,
+		model: runResult.model,
+		workDirectory,
+		codexSessionId: runResult.codexSessionId,
+		codexThreadSource: runResult.codexThreadSource,
+		isTemporary: true,
+		messages: [userMessage, assistantMessage],
+	};
+
+	await reportProgress(onProgress, "Saving session");
+	await updateStoredSessions((latestSessions) => {
+		if (existingSession) {
+			// Keep a rename, archive or reply saved while Codex was running.
+			const latest = latestSessions.find((session) => session.id === existingSession.id);
+			const messages = latest?.codexThreadSource === "extension"
+				? latest.messages
+				: existingSession.messages;
+			nextSession = {
+				...nextSession,
+				...(latest ?? existingSession),
+				title: values.title?.trim() || latest?.title || title,
 				model: runResult.model,
 				workDirectory,
 				codexSessionId: runResult.codexSessionId,
-				isTemporary: true,
-				messages: [userMessage, assistantMessage],
+				codexThreadSource: runResult.codexThreadSource,
+				updatedAt: assistantMessage.createdAt,
+				isTemporary: false,
+				messages: [...messages, userMessage, assistantMessage],
 			};
-
-	const nextSessions = existingSession
-		? sessions.some((session) => session.id === existingSession.id)
-			? sessions.map((session) =>
-					session.id === existingSession.id ? nextSession : session,
-				)
-			: [nextSession, ...sessions]
-		: [nextSession, ...sessions];
-	await reportProgress(onProgress, "Saving session");
-	await writeSessions(nextSessions);
+		}
+		return putSession(latestSessions, nextSession);
+	});
 
 	return nextSession;
 }
@@ -404,7 +473,10 @@ export function renderTranscriptMarkdown(session: Session) {
 		.filter(Boolean)
 		.join("\n\n---\n\n");
 
-	return transcript || "_No messages yet._";
+	const notice = verifiedThreadId(session)
+		? ""
+		: "_No verified Codex thread is linked. A follow-up starts a new Codex thread without the earlier context._";
+	return [notice, transcript || "_No messages yet._"].filter(Boolean).join("\n\n");
 }
 
 function filterSystemPrompt(
@@ -731,7 +803,7 @@ async function runCodexPrompt({
 }): Promise<CodexRunResult> {
 	await mkdir(OUTPUT_DIR, { recursive: true });
 
-	const beforeIndex = await readCodexSessionIndex(getAmbientCodexHome());
+	const resumeId = verifiedThreadId(existingSession);
 	const outputFile = join(OUTPUT_DIR, `${createId("codex-output")}.txt`);
 	const prompt = buildCodexPrompt({
 		systemPrompt,
@@ -742,8 +814,8 @@ async function runCodexPrompt({
 
 	const execArgs = [
 		"exec",
+		"--json",
 		"--skip-git-repo-check",
-		"--full-auto",
 		"-s",
 		"read-only",
 		"-o",
@@ -762,24 +834,60 @@ async function runCodexPrompt({
 		]),
 	];
 
-	const args = existingSession?.codexSessionId
-		? [...execArgs, "resume", existingSession.codexSessionId, prompt]
+	const args = resumeId
+		? [...execArgs, "resume", resumeId, prompt]
 		: [...execArgs, prompt];
 
-	await spawnCodex(args, onProgress);
+	const startedThreadId = await spawnCodex(args, onProgress);
+	if (resumeId && startedThreadId && resumeId !== startedThreadId) {
+		throw new Error("Codex returned a different thread than the one requested.");
+	}
 
 	const lastMessage = await readFile(outputFile, "utf8").catch(() => "");
-	const afterIndex = await readCodexSessionIndex(getAmbientCodexHome());
-	const sessionId =
-		existingSession?.codexSessionId ||
-		findNewestCodexSessionId(beforeIndex, afterIndex) ||
-		(await findMatchingCodexSessionId(beforeIndex, prompt));
 
 	return {
 		lastMessage,
-		codexSessionId: sessionId,
+		codexSessionId: resumeId || startedThreadId,
+		codexThreadSource: resumeId
+			? existingSession?.codexThreadSource
+			: startedThreadId ? "extension" : undefined,
 		model,
 	};
+}
+
+// With --json, Codex reports failures as stdout events, not on stderr.
+function describeCodexFailure(stdout: string, stderr: string) {
+	const messages = new Set<string>();
+	const otherOutput: string[] = [];
+	for (const line of stdout.split("\n")) {
+		try {
+			const event = JSON.parse(line);
+			const message = event?.type === "error" ? event.message
+				: event?.type === "turn.failed" ? event.error?.message : undefined;
+			if (typeof message === "string" && message.trim()) messages.add(message.trim());
+		} catch {
+			otherOutput.push(line);
+		}
+	}
+	return messages.size > 0
+		? [...messages].join("\n")
+		: [stderr.trim(), otherOutput.join("\n").trim()].filter(Boolean).join("\n");
+}
+
+function threadIdFromEvents(stdout: string) {
+	const ids = new Set<string>();
+	for (const line of stdout.split("\n")) {
+		try {
+			const event = JSON.parse(line);
+			if (event?.type === "thread.started" && typeof event.thread_id === "string" && event.thread_id) {
+				ids.add(event.thread_id);
+			}
+		} catch {
+			// Ignore non-event output.
+		}
+	}
+	if (ids.size > 1) throw new Error("Codex reported more than one thread for this request.");
+	return ids.values().next().value;
 }
 
 async function spawnCodex(
@@ -789,7 +897,7 @@ async function spawnCodex(
 	const codexBinaryPath = await getCodexBinaryPath();
 	await reportProgress(onProgress, `Codex binary: ${codexBinaryPath}`);
 
-	return new Promise<void>((resolve, reject) => {
+	return new Promise<string | undefined>((resolve, reject) => {
 		const child = spawn(codexBinaryPath, args, {
 			detached: process.platform !== "win32",
 			env: buildCodexEnvironment(),
@@ -815,8 +923,8 @@ async function spawnCodex(
 			}
 		}, CODEX_TIMEOUT_MS);
 
-		child.stdout.on("data", (chunk) => {
-			stdout += chunk.toString();
+		child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+			stdout += chunk;
 		});
 		child.stderr.on("data", (chunk) => {
 			stderr += chunk.toString();
@@ -849,10 +957,7 @@ async function spawnCodex(
 			isSettled = true;
 			clearTimeout(timeout);
 			if (didTimeout) {
-				const detail = [stderr.trim(), stdout.trim()]
-					.filter(Boolean)
-					.join("\n")
-					.trim();
+				const detail = describeCodexFailure(stdout, stderr);
 				reject(
 					new Error(
 						[
@@ -867,14 +972,15 @@ async function spawnCodex(
 				return;
 			}
 			if (code === 0) {
-				resolve();
+				try {
+					resolve(threadIdFromEvents(stdout));
+				} catch (error) {
+					reject(error);
+				}
 				return;
 			}
 
-			const detail = [stderr.trim(), stdout.trim()]
-				.filter(Boolean)
-				.join("\n")
-				.trim();
+			const detail = describeCodexFailure(stdout, stderr);
 			reject(
 				new Error(detail || `Codex CLI exited with status code ${code ?? -1}.`),
 			);
@@ -1050,31 +1156,7 @@ async function readAmbientCodexSessions(): Promise<Session[]> {
 			parseAmbientSessionFile(sessionFile, indexById),
 		),
 	);
-	const parsedSessions = sessions.filter((session): session is Session =>
-		Boolean(session),
-	);
-	const parsedIds = new Set(
-		parsedSessions
-			.map((session) => session.codexSessionId)
-			.filter((id): id is string => Boolean(id)),
-	);
-
-	for (const indexEntry of indexEntries) {
-		if (parsedIds.has(indexEntry.id)) {
-			continue;
-		}
-		parsedSessions.push({
-			id: makeAmbientSessionId(indexEntry.id),
-			title: indexEntry.thread_name?.trim() || "Untitled session",
-			createdAt: indexEntry.updated_at || new Date(0).toISOString(),
-			updatedAt: indexEntry.updated_at || new Date(0).toISOString(),
-			model: DEFAULT_MODEL,
-			codexSessionId: indexEntry.id,
-			messages: [],
-		});
-	}
-
-	return parsedSessions;
+	return sessions.filter((session): session is Session => Boolean(session));
 }
 
 async function parseAmbientSessionFile(
@@ -1127,6 +1209,7 @@ async function parseAmbientSessionFile(
 				DEFAULT_MODEL,
 			workDirectory: metaPayload?.cwd?.trim(),
 			codexSessionId,
+			codexThreadSource: "ambient",
 			messages,
 		};
 	} catch {
@@ -1141,7 +1224,18 @@ function parseAmbientMessages(
 
 	for (const record of records) {
 		if (record.type === "event_msg") {
-			const payload = record.payload as AmbientEventPayload | undefined;
+			const payload = normalizeUserMessage(
+				record.payload as AmbientEventPayload | undefined,
+			);
+			const previous = messages[messages.length - 1];
+			if (
+				payload?.type === "user_message" &&
+				previous?.role === "user" &&
+				previous.text === payload.message &&
+				previous.createdAt === record.timestamp
+			) {
+				continue;
+			}
 			if (payload?.type === "user_message" && payload.message) {
 				messages.push({
 					id: createId("msg"),
@@ -1197,6 +1291,26 @@ function parseAmbientMessages(
 	return messages;
 }
 
+// Newer Codex versions log user messages as completed items.
+function normalizeUserMessage(
+	payload: AmbientEventPayload | undefined,
+): AmbientEventPayload | undefined {
+	if (payload?.type !== "item_completed" || payload.item?.type !== "UserMessage") {
+		return payload;
+	}
+	const content = payload.item.content ?? [];
+	return {
+		type: "user_message",
+		message: content
+			.filter((item) => item.type === "text" && item.text)
+			.map((item) => item.text)
+			.join("\n\n"),
+		local_images: content
+			.filter((item) => item.type === "local_image" && item.path)
+			.map((item) => item.path as string),
+	};
+}
+
 function summarizeAmbientAttachments(
 	payload: AmbientEventPayload,
 ): AttachmentSummary[] | undefined {
@@ -1234,6 +1348,15 @@ function makeAmbientSessionId(codexSessionId: string) {
 	return `ambient_${codexSessionId}`;
 }
 
+export function verifiedThreadId(session?: Session) {
+	if (!session?.codexSessionId) return undefined;
+	if (session.codexThreadSource === "extension" ||
+		(session.codexThreadSource === "ambient" && session.id === makeAmbientSessionId(session.codexSessionId))) {
+		return session.codexSessionId;
+	}
+	return undefined;
+}
+
 function mergeSessions(localSessions: Session[], ambientSessions: Session[]) {
 	const ambientByCodexId = new Map(
 		ambientSessions
@@ -1241,46 +1364,22 @@ function mergeSessions(localSessions: Session[], ambientSessions: Session[]) {
 			.map((session) => [session.codexSessionId as string, session]),
 	);
 	const mergedSessions: Session[] = [];
+	const alreadyListed = new Set<string>();
 
 	for (const localSession of localSessions) {
-		if (!localSession.codexSessionId) {
-			const matchedAmbientSession = findAmbientMatchForLocalSession(
-				localSession,
-				[...ambientByCodexId.values()],
-			);
-			if (!matchedAmbientSession?.codexSessionId) {
-				mergedSessions.push(localSession);
-				continue;
+		// For an older imported row, re-establish identity from the ambient
+		// log's canonical row ID, not from the unverified stored thread ID.
+		const legacyImport = !localSession.codexThreadSource && localSession.id.startsWith("ambient_")
+			? ambientByCodexId.get(localSession.id.slice("ambient_".length))
+			: undefined;
+		const threadId = verifiedThreadId(localSession) || legacyImport?.codexSessionId;
+		const ambientSession = threadId ? ambientByCodexId.get(threadId) : undefined;
+		if (!ambientSession || !threadId) {
+			// An older chat is not linked to its thread, but must not appear twice.
+			const possibleThread = ambientByCodexId.get(localSession.codexSessionId ?? "");
+			if (possibleThread?.codexSessionId && hasSameUserMessages(localSession, possibleThread)) {
+				alreadyListed.add(possibleThread.codexSessionId);
 			}
-
-			mergedSessions.push({
-				...matchedAmbientSession,
-				...localSession,
-				id: localSession.id,
-				title: localSession.title?.trim() || matchedAmbientSession.title,
-				model: matchedAmbientSession.model || localSession.model,
-				workDirectory:
-					matchedAmbientSession.workDirectory || localSession.workDirectory,
-				codexSessionId: matchedAmbientSession.codexSessionId,
-				createdAt: chooseEarlierDate(
-					localSession.createdAt,
-					matchedAmbientSession.createdAt,
-				),
-				updatedAt: chooseLaterDate(
-					localSession.updatedAt,
-					matchedAmbientSession.updatedAt,
-				),
-				messages:
-					matchedAmbientSession.messages.length > 0
-						? matchedAmbientSession.messages
-						: localSession.messages,
-			});
-			ambientByCodexId.delete(matchedAmbientSession.codexSessionId);
-			continue;
-		}
-
-		const ambientSession = ambientByCodexId.get(localSession.codexSessionId);
-		if (!ambientSession) {
 			mergedSessions.push(localSession);
 			continue;
 		}
@@ -1292,8 +1391,8 @@ function mergeSessions(localSessions: Session[], ambientSessions: Session[]) {
 			title: localSession.title?.trim() || ambientSession.title,
 			model: ambientSession.model || localSession.model,
 			workDirectory: ambientSession.workDirectory || localSession.workDirectory,
-			codexSessionId:
-				ambientSession.codexSessionId || localSession.codexSessionId,
+			codexSessionId: threadId,
+			codexThreadSource: localSession.codexThreadSource || "ambient",
 			createdAt: chooseEarlierDate(
 				localSession.createdAt,
 				ambientSession.createdAt,
@@ -1303,20 +1402,35 @@ function mergeSessions(localSessions: Session[], ambientSessions: Session[]) {
 				ambientSession.updatedAt,
 			),
 			messages:
-				ambientSession.messages.length > 0
+				localSession.codexThreadSource !== "extension" && ambientSession.messages.length > 0
 					? ambientSession.messages
 					: localSession.messages,
 		});
-		ambientByCodexId.delete(localSession.codexSessionId);
+		ambientByCodexId.delete(threadId);
 	}
 
 	for (const ambientSession of ambientByCodexId.values()) {
+		if (alreadyListed.has(ambientSession.codexSessionId ?? "")) continue;
 		if (isPersistentAmbientSession(ambientSession)) {
 			mergedSessions.push(ambientSession);
 		}
 	}
 
 	return mergedSessions;
+}
+
+function hasSameUserMessages(localSession: Session, ambientSession: Session) {
+	const userTexts = (session: Session) =>
+		session.messages
+			.filter((message) => message.role === "user")
+			.map((message) => message.text.trim());
+	const local = userTexts(localSession);
+	const ambient = userTexts(ambientSession);
+	return (
+		local.length > 0 &&
+		local.length === ambient.length &&
+		local.every((text, index) => ambient[index].includes(text))
+	);
 }
 
 function isPersistentAmbientSession(session: Session) {
@@ -1327,73 +1441,12 @@ function countUserMessages(session: Session) {
 	return session.messages.filter((message) => message.role === "user").length;
 }
 
-function findAmbientMatchForLocalSession(
-	localSession: Session,
-	ambientSessions: Session[],
-) {
-	const localUserMessage = localSession.messages.find(
-		(message) => message.role === "user",
-	)?.text;
-	const localAssistantMessage = [...localSession.messages]
-		.reverse()
-		.find((message) => message.role === "assistant")?.text;
-
-	if (!localUserMessage || !localAssistantMessage) {
-		return undefined;
-	}
-
-	return ambientSessions
-		.filter((ambientSession) => {
-			const ambientUserMessage = ambientSession.messages.find(
-				(message) => message.role === "user",
-			)?.text;
-			const ambientAssistantMessage = [...ambientSession.messages]
-				.reverse()
-				.find((message) => message.role === "assistant")?.text;
-
-			if (!ambientUserMessage || !ambientAssistantMessage) {
-				return false;
-			}
-
-			if (!ambientUserMessage.includes(localUserMessage.trim())) {
-				return false;
-			}
-
-			if (ambientAssistantMessage.trim() !== localAssistantMessage.trim()) {
-				return false;
-			}
-
-			return areDatesClose(localSession.createdAt, ambientSession.createdAt);
-		})
-		.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0];
-}
-
-function areDatesClose(left: string, right: string, maxDiffMs = 5 * 60 * 1000) {
-	const leftMs = new Date(left).getTime();
-	const rightMs = new Date(right).getTime();
-	if (Number.isNaN(leftMs) || Number.isNaN(rightMs)) {
-		return false;
-	}
-	return Math.abs(leftMs - rightMs) <= maxDiffMs;
-}
-
 function chooseEarlierDate(left: string, right: string) {
 	return left.localeCompare(right) <= 0 ? left : right;
 }
 
 function chooseLaterDate(left: string, right: string) {
 	return left.localeCompare(right) >= 0 ? left : right;
-}
-
-function findNewestCodexSessionId(
-	before: CodexIndexEntry[],
-	after: CodexIndexEntry[],
-) {
-	const previousIds = new Set(before.map((entry) => entry.id));
-	const newest = [...after]
-		.filter((entry) => !previousIds.has(entry.id))
-		.sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""))[0];
-	return newest?.id;
 }
 
 async function expandAttachmentPaths(inputPaths: string[]) {
@@ -1521,27 +1574,6 @@ function buildCodexPrompt({
 		.join("\n\n");
 }
 
-async function findMatchingCodexSessionId(
-	beforeIndex: CodexIndexEntry[],
-	prompt: string,
-) {
-	const previousIds = new Set(beforeIndex.map((entry) => entry.id));
-	const ambientSessions = await readAmbientCodexSessions();
-
-	return ambientSessions
-		.filter(
-			(session) =>
-				Boolean(session.codexSessionId) &&
-				!previousIds.has(session.codexSessionId as string) &&
-				session.messages.some(
-					(message) =>
-						message.role === "user" && message.text.trim() === prompt.trim(),
-				),
-		)
-		.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))[0]
-		?.codexSessionId;
-}
-
 async function normalizeSelectedSkills(skills: string[]) {
 	if (skills.length > 0) {
 		return skills;
@@ -1610,21 +1642,23 @@ async function pruneInactiveTemporarySessions(sessions: Session[]) {
 		return sessions;
 	}
 
-	const expiredIds = new Set(expiredSessions.map((session) => session.id));
-	const nextSessions = sessions.filter(
-		(session) => !expiredIds.has(session.id),
-	);
-	await writeSessions(
-		nextSessions.filter((session) => !session.id.startsWith("ambient_")),
-	);
-	await Promise.all(
-		expiredSessions.map((session) =>
-			session.codexSessionId
-				? deleteAmbientCodexArtifacts(session.codexSessionId)
-				: Promise.resolve(),
-		),
-	);
-	return nextSessions;
+	// Check the stored row again: a follow-up may have kept the chat meanwhile.
+	const candidateIds = new Set(expiredSessions.map((session) => session.id));
+	const removedIds = new Set<string>();
+	await updateStoredSessions((storedSessions) => {
+		for (const session of storedSessions) {
+			if (candidateIds.has(session.id) && isTemporarySessionExpired(session, inactiveDeleteMinutes)) {
+				removedIds.add(session.id);
+			}
+		}
+		return removedIds.size > 0
+			? storedSessions.filter((session) => !removedIds.has(session.id))
+			: storedSessions;
+	});
+	for (const session of expiredSessions) {
+		if (removedIds.has(session.id)) await deleteTemporarySession(session);
+	}
+	return sessions.filter((session) => !removedIds.has(session.id));
 }
 
 function isTemporarySessionExpired(
@@ -1727,32 +1761,11 @@ async function removeCodexSessionFiles(
 	codexSessionId: string,
 ) {
 	const sessionsRoot = join(codexHome, "sessions");
-	const matches = await findFilesContainingId(sessionsRoot, codexSessionId);
-	await Promise.all(matches.map((filePath) => rm(filePath, { force: true })));
-}
-
-async function findFilesContainingId(
-	root: string,
-	needle: string,
-): Promise<string[]> {
-	try {
-		const entries = await readdir(root, { withFileTypes: true });
-		const matches: string[] = [];
-
-		for (const entry of entries) {
-			const fullPath = join(root, entry.name);
-			if (entry.isDirectory()) {
-				matches.push(...(await findFilesContainingId(fullPath, needle)));
-				continue;
-			}
-			if (entry.isFile() && entry.name.includes(needle)) {
-				matches.push(fullPath);
-			}
-		}
-
-		return matches;
-	} catch {
-		return [];
+	const files = await findSessionLogFiles(sessionsRoot);
+	for (const filePath of files) {
+		if (!basename(filePath).endsWith(`-${codexSessionId}.jsonl`)) continue;
+		const session = await parseAmbientSessionFile(filePath, new Map());
+		if (session?.codexSessionId === codexSessionId) await rm(filePath, { force: true });
 	}
 }
 
